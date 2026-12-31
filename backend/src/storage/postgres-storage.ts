@@ -13,10 +13,17 @@ import type {
   WebhookOutboxRow,
 } from '../services/webhook-types';
 
-import type { Invoice, InvoiceRefund, StatusEvent, StatusEventStatus, UnmatchedPayment } from './memory-storage';
+import type {
+  AnchorMismatchFinding,
+  Invoice,
+  InvoiceRefund,
+  StatusEvent,
+  StatusEventStatus,
+  UnmatchedPayment,
+} from './memory-storage';
 
 /** Last migration this build expects to be applied. */
-export const EXPECTED_SCHEMA_VERSION = '0007_partial_refunds';
+export const EXPECTED_SCHEMA_VERSION = '0008_anchor_storage';
 
 /**
  * Verify the database has been migrated by the versioned runner. Throws an
@@ -99,6 +106,9 @@ export class PostgresStorage {
         ALTER TABLE invoices ADD COLUMN IF NOT EXISTS claimable_reclaim_at TIMESTAMPTZ;
         ALTER TABLE invoices ADD COLUMN IF NOT EXISTS claimable_reclaimed_at TIMESTAMPTZ;
         ALTER TABLE invoices ADD COLUMN IF NOT EXISTS anchoring_tx_hash VARCHAR(64);
+        ALTER TABLE invoices ADD COLUMN IF NOT EXISTS anchor_ledger_key TEXT;
+        ALTER TABLE invoices ADD COLUMN IF NOT EXISTS anchor_live_until_ledger BIGINT;
+        ALTER TABLE invoices ADD COLUMN IF NOT EXISTS anchor_expires_at TIMESTAMP;
         ALTER TABLE invoices ADD COLUMN IF NOT EXISTS batch_anchor JSONB;
         ALTER TABLE invoices ADD COLUMN IF NOT EXISTS settlement VARCHAR(16) NOT NULL DEFAULT 'classic';
         ALTER TABLE invoices ADD COLUMN IF NOT EXISTS escrow_contract_id TEXT;
@@ -139,6 +149,25 @@ export class PostgresStorage {
         CREATE INDEX IF NOT EXISTS idx_invoices_payer_public_key ON invoices(payer_public_key);
         CREATE INDEX IF NOT EXISTS idx_invoices_payments_gin ON invoices USING GIN (payments jsonb_path_ops);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_refund_tx_hash ON invoices(refund_tx_hash) WHERE refund_tx_hash IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS event_cursors (
+          contract_id TEXT PRIMARY KEY,
+          last_ledger BIGINT NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS anchor_mismatch_findings (
+          id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+          invoice_id TEXT NOT NULL,
+          seller_public_key TEXT NOT NULL,
+          claimed_digest VARCHAR(64) NOT NULL,
+          expected_digest VARCHAR(64),
+          tx_hash VARCHAR(64) NOT NULL,
+          ledger BIGINT NOT NULL,
+          contract_id TEXT NOT NULL,
+          detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          UNIQUE (contract_id, tx_hash, invoice_id, claimed_digest)
+        );
+        CREATE INDEX IF NOT EXISTS idx_anchor_mismatch_findings_invoice
+          ON anchor_mismatch_findings(invoice_id, detected_at);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_claim_tx_hash ON invoices(claim_tx_hash) WHERE claim_tx_hash IS NOT NULL;
         CREATE TABLE IF NOT EXISTS webhook_outbox (
           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -648,6 +677,18 @@ export class PostgresStorage {
       fields.push(`batch_anchor = $${paramIndex++}`);
       values.push(updates.batchAnchor ? JSON.stringify(updates.batchAnchor) : null);
     }
+    if (updates.anchorLedgerKey !== undefined) {
+      fields.push(`anchor_ledger_key = $${paramIndex++}`);
+      values.push(updates.anchorLedgerKey);
+    }
+    if (updates.anchorLiveUntilLedger !== undefined) {
+      fields.push(`anchor_live_until_ledger = $${paramIndex++}`);
+      values.push(updates.anchorLiveUntilLedger);
+    }
+    if (updates.anchorExpiresAt !== undefined) {
+      fields.push(`anchor_expires_at = $${paramIndex++}`);
+      values.push(updates.anchorExpiresAt);
+    }
     if (updates.description !== undefined) {
       fields.push(`description = $${paramIndex++}`);
       values.push(updates.description);
@@ -791,7 +832,7 @@ export class PostgresStorage {
   ): Promise<Invoice | undefined> {
     await this.ensureSchema();
     const existing = await this.getInvoiceById(id);
-    if (!existing || existing.status !== 'PAID') return undefined;
+    if (!existing || (existing.status !== 'PAID' && !(existing.settlement === 'escrow' && existing.status === 'ESCROWED'))) return undefined;
     const client = await this.db.connect();
     let updated: Invoice | undefined;
     try {
@@ -799,7 +840,7 @@ export class PostgresStorage {
       const result = await client.query(
         `UPDATE invoices
          SET status = 'REFUNDED', refund_tx_hash = $2, refunded_at = $3, refund_ledger = $4
-         WHERE id = $1 AND status = 'PAID'
+         WHERE id = $1 AND (status = 'PAID' OR (status = 'ESCROWED' AND settlement = 'escrow'))
          RETURNING *`,
         [id, refundTxHash, meta?.refundedAt ?? new Date(), meta?.ledger ?? null],
       );
@@ -1473,6 +1514,77 @@ export class PostgresStorage {
     return count;
   }
 
+  async getEventCursor(contractId: string): Promise<number | undefined> {
+    await this.ensureSchema();
+    const result = await this.db.query(
+      'SELECT last_ledger FROM event_cursors WHERE contract_id = $1',
+      [contractId],
+    );
+    return result.rows[0] ? Number(result.rows[0].last_ledger) : undefined;
+  }
+
+  async setEventCursor(contractId: string, lastLedger: number): Promise<number> {
+    await this.ensureSchema();
+    const result = await this.db.query(
+      `INSERT INTO event_cursors (contract_id, last_ledger, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (contract_id) DO UPDATE
+       SET last_ledger = GREATEST(event_cursors.last_ledger, EXCLUDED.last_ledger),
+           updated_at = NOW()
+       RETURNING last_ledger`,
+      [contractId, lastLedger],
+    );
+    return Number(result.rows[0].last_ledger);
+  }
+
+  async recordAnchorMismatch(finding: AnchorMismatchFinding): Promise<void> {
+    await this.ensureSchema();
+    await this.db.query(
+      `INSERT INTO anchor_mismatch_findings (
+        invoice_id, seller_public_key, claimed_digest, expected_digest,
+        tx_hash, ledger, contract_id, detected_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      ON CONFLICT (contract_id, tx_hash, invoice_id, claimed_digest) DO NOTHING`,
+      [
+        finding.invoiceId,
+        finding.sellerPublicKey,
+        finding.claimedDigest,
+        finding.expectedDigest ?? null,
+        finding.txHash,
+        finding.ledger,
+        finding.contractId,
+        finding.detectedAt,
+      ],
+    );
+  }
+
+  async getAnchorMismatchFindings(filter?: { invoiceId?: string }): Promise<AnchorMismatchFinding[]> {
+    await this.ensureSchema();
+    const result = filter?.invoiceId
+      ? await this.db.query(
+          `SELECT invoice_id, seller_public_key, claimed_digest, expected_digest,
+                  tx_hash, ledger, contract_id, detected_at
+           FROM anchor_mismatch_findings WHERE invoice_id = $1
+           ORDER BY detected_at, id`,
+          [filter.invoiceId],
+        )
+      : await this.db.query(
+          `SELECT invoice_id, seller_public_key, claimed_digest, expected_digest,
+                  tx_hash, ledger, contract_id, detected_at
+           FROM anchor_mismatch_findings ORDER BY detected_at, id`,
+        );
+    return result.rows.map((row) => ({
+      invoiceId: row.invoice_id,
+      sellerPublicKey: row.seller_public_key,
+      claimedDigest: row.claimed_digest,
+      expectedDigest: row.expected_digest ?? undefined,
+      txHash: row.tx_hash,
+      ledger: Number(row.ledger),
+      contractId: row.contract_id,
+      detectedAt: new Date(row.detected_at),
+    }));
+  }
+
   // Map database row to Invoice interface
   private mapRow(row: any): Invoice {
     const lineItems = Array.isArray(row.metadata?.lineItems)
@@ -1521,6 +1633,12 @@ export class PostgresStorage {
       claimableReclaimAt: row.claimable_reclaim_at ? new Date(row.claimable_reclaim_at) : undefined,
       claimableReclaimedAt: row.claimable_reclaimed_at ? new Date(row.claimable_reclaimed_at) : undefined,
       anchoringTxHash: row.anchoring_tx_hash || undefined,
+      anchorLedgerKey: row.anchor_ledger_key || undefined,
+      anchorLiveUntilLedger:
+        row.anchor_live_until_ledger === null || row.anchor_live_until_ledger === undefined
+          ? undefined
+          : Number(row.anchor_live_until_ledger),
+      anchorExpiresAt: row.anchor_expires_at ? new Date(row.anchor_expires_at) : undefined,
       batchAnchor: row.batch_anchor ?? undefined,
       payerPublicKey: row.payer_public_key || undefined,
       ledger: row.ledger === null || row.ledger === undefined ? undefined : Number(row.ledger),

@@ -17,7 +17,7 @@ const payer = Stellar.Keypair.random();
 const seller = Stellar.Keypair.random();
 const other = Stellar.Keypair.random();
 
-const { default: app } = await import('../src/server-mvp');
+const { default: app } = await import('../src/app');
 const { default: memoryStorage } = await import('../src/storage/memory-storage');
 
 let server: Server;
@@ -273,6 +273,25 @@ describe('POST /api/sep7/callback/:invoiceId', () => {
     const reused = await postCallback(otherInvoice.id, { body: { xdr: tx.toXDR() } });
     expect(reused.status).toBe(400);
     expect(reused.body.code).toBe('TX_HASH_ALREADY_USED');
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it('settles a partially paid invoice whose stored amounts are bigint stroops', async () => {
+    const invoice = seedInvoice({ amount: 15_000_000n, receivedAmount: 5_000_000n });
+    const tx = signedEnvelope(invoice, { amount: '1' });
+    const txHash = tx.hash().toString('hex');
+    const submit = vi.spyOn(horizon, 'submitTransaction').mockResolvedValue({
+      hash: txHash,
+      ledger: 556,
+    } as any);
+
+    const result = await postCallback(invoice.id, { body: { xdr: tx.toXDR() } });
+
+    expect(result.status).toBe(200);
+    const stored = memoryStorage.getInvoiceById(invoice.id)!;
+    expect(stored.status).toBe('PAID');
+    expect(stored.receivedAmount).toBe(15_000_000n);
+    expect(stored.payments[0].amount).toBe(10_000_000n);
     expect(submit).toHaveBeenCalledTimes(1);
   });
 

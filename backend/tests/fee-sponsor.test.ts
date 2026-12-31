@@ -142,6 +142,14 @@ describe('fee sponsorship', () => {
     expect(reserve.mock.calls[0][1]).toEqual({ perInvoice: 3, perPayerDaily: 5, dailyBudgetStroops: 5_000_000n });
   });
 
+  it('compares bigint stroop invoice totals with the decimal envelope amount', async () => {
+    mockHorizon();
+    const service = new FeeSponsorService(memoryStore().store);
+    const record = invoice({ amount: 15_000_000n, receivedAmount: 5_000_000n });
+    const signed = await service.sponsor(record, buildInner({ memo: record.memo, amount: '1' }).toXDR(), payer.publicKey());
+    expect(signed.signedXdr).toBeTruthy();
+  });
+
   it('does not hand an issued envelope to a request with other signatures', async () => {
     mockHorizon();
     const service = new FeeSponsorService(memoryStore().store);

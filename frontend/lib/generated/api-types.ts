@@ -166,6 +166,7 @@ export type HealthDetail = {
   jobs: JobStatus[];
   /** True when any job led by this instance is stalled. */
   jobsStalled: boolean;
+  keeper: KeeperHealth;
 };
 
 export type HealthStatus = {
@@ -256,6 +257,13 @@ export type Invoice = {
   deprecatedLegacyProofDigest?: string;
   /** Canonical string of deprecatedLegacyProofDigest. */
   deprecatedLegacyProofCanonical?: string;
+  /** On-chain receipt anchor metadata and TTL tracking (#1238). */
+  anchor?: {
+    txHash?: string;
+    ledgerKey?: string;
+    liveUntilLedger?: number;
+    approximateExpiresAt?: string;
+  };
 };
 
 export type InvoiceBackupImportRow = {
@@ -376,6 +384,13 @@ export type InvoiceBackupRecord = {
   payments: InvoicePayment[];
   receivedAmount: string;
   remainingAmount: string;
+  /** On-chain receipt anchor metadata and TTL tracking (#1238). */
+  anchor?: {
+    txHash?: string;
+    ledgerKey?: string;
+    liveUntilLedger?: number;
+    approximateExpiresAt?: string;
+  };
 };
 
 export type InvoicePayment = {
@@ -414,6 +429,18 @@ export type JobStatus = {
   nextRunAt: string | null;
   /** Led here but no success within 3x the interval. */
   stalled: boolean;
+};
+
+export type KeeperHealth = {
+  enabled: boolean;
+  accountPublicKey: string | null;
+  balanceXlm: string | null;
+  nextExpiryLedger: number | null;
+  nextExpiryApproximateAt: string | null;
+  dailySpentStroops: string;
+  dailyBudgetStroops: string;
+  lastRunAt: string | null;
+  lastStopReason: string | null;
 };
 
 export type LineItem = {
@@ -508,6 +535,13 @@ export type PayerReceipt = {
   deprecatedLegacyProofDigest?: string;
   /** Canonical string of deprecatedLegacyProofDigest. */
   deprecatedLegacyProofCanonical?: string;
+  /** On-chain receipt anchor metadata and TTL tracking (#1238). */
+  anchor?: {
+    txHash?: string;
+    ledgerKey?: string;
+    liveUntilLedger?: number;
+    approximateExpiresAt?: string;
+  };
   /** Sum this account paid towards the invoice, as a decimal string. */
   payerContribution: string;
 };
@@ -788,6 +822,50 @@ export interface PrepareBatchAnchorOperation {
     403: ErrorEnvelope;
     404: ErrorEnvelope;
     409: ErrorEnvelope;
+    500: ErrorEnvelope;
+    503: ErrorEnvelope;
+  };
+}
+
+export type RestoreAnchorParams = {
+  /** Invoice id. */
+  id: string;
+};
+/** POST /api/anchors/{id}/restore: Restore an archived on-chain receipt anchor (seller session, rate-limited) */
+export type RestoreAnchorResponse = {
+  success: true;
+  data: {
+    status: "restored" | "already_live";
+    invoiceId: string;
+    ledgerKey: string;
+    liveUntilLedger: number;
+    approximateExpiresAt: string;
+    restoreTxHash?: string;
+    extendTxHash?: string;
+  };
+};
+export interface RestoreAnchorOperation {
+  method: "post";
+  path: "/api/anchors/{id}/restore";
+  params: RestoreAnchorParams;
+  responses: {
+    200: {
+      success: true;
+      data: {
+        status: "restored" | "already_live";
+        invoiceId: string;
+        ledgerKey: string;
+        liveUntilLedger: number;
+        approximateExpiresAt: string;
+        restoreTxHash?: string;
+        extendTxHash?: string;
+      };
+    };
+    400: ErrorEnvelope;
+    401: ErrorEnvelope;
+    403: ErrorEnvelope;
+    404: ErrorEnvelope;
+    429: ErrorEnvelope;
     500: ErrorEnvelope;
     503: ErrorEnvelope;
   };
@@ -2417,9 +2495,9 @@ export interface Sep7CallbackOperation {
 }
 
 export type GetStellarAccountQuery = {
-  publicKey?: string;
+  publicKey: string;
 };
-/** GET /api/stellar/account: Mock Stellar account (MVP placeholder data) */
+/** GET /api/stellar/account: Read a Stellar account from Horizon */
 export type GetStellarAccountResponse = {
   success: true;
   data: StellarAccount;
@@ -2434,6 +2512,83 @@ export interface GetStellarAccountOperation {
       data: StellarAccount;
     };
     400: ErrorEnvelope;
+    404: ErrorEnvelope;
+    502: ErrorEnvelope;
+  };
+}
+
+export type GetStellarPaymentsQuery = {
+  publicKey: string;
+  limit?: number;
+};
+/** GET /api/stellar/payments: Read recent account payments from Horizon */
+export type GetStellarPaymentsResponse = {
+  success: true;
+  data: Array<{
+    id: string;
+    txHash: string;
+    from: string;
+    to: string;
+    amount: string;
+    assetCode: string;
+    assetIssuer?: string;
+    memo?: string;
+    memoType?: string;
+    ledger: number;
+    createdAt: string;
+  }>;
+};
+export interface GetStellarPaymentsOperation {
+  method: "get";
+  path: "/api/stellar/payments";
+  query: GetStellarPaymentsQuery;
+  responses: {
+    200: {
+      success: true;
+      data: Array<{
+        id: string;
+        txHash: string;
+        from: string;
+        to: string;
+        amount: string;
+        assetCode: string;
+        assetIssuer?: string;
+        memo?: string;
+        memoType?: string;
+        ledger: number;
+        createdAt: string;
+      }>;
+    };
+    400: ErrorEnvelope;
+    502: ErrorEnvelope;
+  };
+}
+
+export type GetStellarTransactionParams = {
+  hash: string;
+};
+/** GET /api/stellar/transaction/{hash}: Read a transaction and its operations from Horizon */
+export type GetStellarTransactionResponse = {
+  success: true;
+  data: {
+    transaction: Record<string, unknown>;
+    operations: Array<Record<string, unknown>>;
+  };
+};
+export interface GetStellarTransactionOperation {
+  method: "get";
+  path: "/api/stellar/transaction/{hash}";
+  params: GetStellarTransactionParams;
+  responses: {
+    200: {
+      success: true;
+      data: {
+        transaction: Record<string, unknown>;
+        operations: Array<Record<string, unknown>>;
+      };
+    };
+    400: ErrorEnvelope;
+    502: ErrorEnvelope;
   };
 }
 
@@ -2890,6 +3045,7 @@ export interface Operations {
   getRoot: GetRootOperation;
   anchorBatch: AnchorBatchOperation;
   prepareBatchAnchor: PrepareBatchAnchorOperation;
+  restoreAnchor: RestoreAnchorOperation;
   getIssuerDomain: GetIssuerDomainOperation;
   getAuthChallenge: GetAuthChallengeOperation;
   logoutAuthSession: LogoutAuthSessionOperation;
@@ -2949,6 +3105,8 @@ export interface Operations {
   updateSellerProfile: UpdateSellerProfileOperation;
   sep7Callback: Sep7CallbackOperation;
   getStellarAccount: GetStellarAccountOperation;
+  getStellarPayments: GetStellarPaymentsOperation;
+  getStellarTransaction: GetStellarTransactionOperation;
   listUnmatchedPayments: ListUnmatchedPaymentsOperation;
   applyUnmatchedPayment: ApplyUnmatchedPaymentOperation;
   resolveUnmatchedPayment: ResolveUnmatchedPaymentOperation;

@@ -77,6 +77,18 @@ describe('MVP payment monitor', () => {
     expect(store.recordUnmatchedPayment).toHaveBeenCalledWith(expect.objectContaining({ reason: 'overpaid', amount: '0.5', invoiceId: 'invoice-1' }));
   });
 
+  it('compares bigint stroop invoice totals with decimal Horizon amounts', async () => {
+    const { map, store } = createHarness([
+      invoice({ amount: 15_000_000n, receivedAmount: 5_000_000n }),
+    ]);
+    const feed = { getRecentPayments: vi.fn(async () => [payment({ amount: '1.5000000' })]) };
+    await runMvpPaymentMonitorPass(store, feed);
+    expect(map.get('invoice-1')?.status).toBe('PAID');
+    expect(store.recordUnmatchedPayment).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: 'overpaid', amount: '0.5', invoiceId: 'invoice-1' }),
+    );
+  });
+
   it('records a payment with the invoice memo that uses the wrong asset', async () => {
     const { map, store } = createHarness([invoice()]);
     await runMvpPaymentMonitorPass(store, { getRecentPayments: vi.fn(async () => [payment({ assetCode: 'USDC', assetIssuer: PAYER })]) });

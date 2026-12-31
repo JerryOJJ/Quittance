@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS invoices (
   expiry_extended BOOLEAN NOT NULL DEFAULT false,
   fee_sponsorship_enabled BOOLEAN NOT NULL DEFAULT false,
   anchoring_tx_hash VARCHAR(64),
+  anchor_ledger_key TEXT,
+  anchor_live_until_ledger BIGINT,
+  anchor_expires_at TIMESTAMP,
   batch_anchor JSONB,
   settlement VARCHAR(16) NOT NULL DEFAULT 'classic',
   escrow_contract_id TEXT,
@@ -369,3 +372,28 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
   checksum TEXT NOT NULL,
   applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Contract event cursor (issue #1232). The API also creates these tables on
+-- first use (backend/src/storage/postgres-storage.ts).
+CREATE TABLE IF NOT EXISTS event_cursors (
+  contract_id TEXT PRIMARY KEY,
+  last_ledger BIGINT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Anchor mismatch findings: an `anchored` event whose digest differs from the
+-- backend's canonical digest is recorded here and never written to the invoice.
+CREATE TABLE IF NOT EXISTS anchor_mismatch_findings (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  invoice_id TEXT NOT NULL,
+  seller_public_key TEXT NOT NULL,
+  claimed_digest VARCHAR(64) NOT NULL,
+  expected_digest VARCHAR(64),
+  tx_hash VARCHAR(64) NOT NULL,
+  ledger BIGINT NOT NULL,
+  contract_id TEXT NOT NULL,
+  detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (contract_id, tx_hash, invoice_id, claimed_digest)
+);
+CREATE INDEX IF NOT EXISTS idx_anchor_mismatch_findings_invoice
+  ON anchor_mismatch_findings(invoice_id, detected_at);

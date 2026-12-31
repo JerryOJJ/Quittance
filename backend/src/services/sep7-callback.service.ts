@@ -8,7 +8,7 @@
  */
 import * as Stellar from '@stellar/stellar-sdk';
 import { NETWORK_PASSPHRASE, server } from '../config/stellar';
-import invoiceService from './invoice-memory.service';
+import invoiceService from './invoice.service';
 import logger from '../utils/log';
 import { amountToStroops, compareDecimals, normalizeStroops } from '../utils/amount-compare';
 import { textMemoMatchesInvoice } from '../utils/memo-normalize';

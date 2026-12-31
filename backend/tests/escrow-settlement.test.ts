@@ -330,6 +330,16 @@ describe('escrow settlement from contract events', () => {
     expect(updated.payerPublicKey).toBe(PAYER);
   });
 
+  it('matches escrow events against an invoice whose amount is bigint stroops', async () => {
+    const invoice = createEscrowInvoice('escrow-invoice-stroops', { amount: 100_000_000n });
+    const key = configuredInvoiceKey(invoice.id);
+    const changed = await processEscrowEvents(memoryStorage, {
+      events: [rawRpcEvent({ type: 'funded', key, payer: PAYER })],
+    });
+    expect(changed).toBe(1);
+    expect(memoryStorage.getInvoiceById(invoice.id)!.status).toBe('ESCROWED');
+  });
+
   it('records a verified create event as the create confirmation', async () => {
     const invoice = createEscrowInvoice('escrow-invoice-create', {
       escrowCreateTxHash: undefined,

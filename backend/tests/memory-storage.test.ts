@@ -3,7 +3,7 @@
 import { beforeEach, describe, it, expect } from 'vitest';
 
 import memoryStorage from '../src/storage/memory-storage';
-import invoiceMemoryService from '../src/services/invoice-memory.service';
+import invoiceMemoryService from '../src/services/invoice.service';
 
 // Two well-formed Stellar public keys (length 56, starts with G, base32 alphabet).
 // Shape only; values are not used for any cryptographic operation.
@@ -90,6 +90,54 @@ beforeEach(() => {
   expect(refetched).toBeTruthy();
   expect(refetched?.memo).toBe(memo);
 });
+
+  it('stores payments and refunds as bigint stroops when given decimal amounts', () => {
+    const invoice = memoryStorage.createInvoice(
+      buildSeed({ amount: 15_000_000n, memo: nextMemo('stroop-mix') }),
+    );
+
+    const partial = memoryStorage.recordPayment(
+      invoice.id,
+      { txHash: 'tx-partial', amount: '0.5', payerPublicKey: SELLER_B, ledger: 10, paidAt: new Date() },
+      '0.5',
+      false,
+    );
+    expect(partial?.status).toBe('PENDING');
+    expect(partial?.receivedAmount).toBe(5_000_000n);
+    expect(partial?.payments[0].amount).toBe(5_000_000n);
+
+    const paid = memoryStorage.recordPayment(
+      invoice.id,
+      { txHash: 'tx-final', amount: 10_000_000n, payerPublicKey: SELLER_B, ledger: 11, paidAt: new Date() },
+      15_000_000n,
+      true,
+    );
+    expect(paid?.status).toBe('PAID');
+    expect(paid?.receivedAmount).toBe(15_000_000n);
+    expect(paid?.payments[1].amount).toBe(10_000_000n);
+
+    const partialRefund = memoryStorage.recordRefund(invoice.id, {
+      txHash: 'tx-refund-1',
+      paymentTxHash: 'tx-final',
+      amount: '1',
+      ledger: 12,
+      refundedAt: new Date(),
+    });
+    expect(partialRefund?.status).toBe('PARTIALLY_REFUNDED');
+    expect(partialRefund?.refundedAmount).toBe(10_000_000n);
+    expect(partialRefund?.refunds?.[0].amount).toBe(10_000_000n);
+
+    const fullRefund = memoryStorage.recordRefund(invoice.id, {
+      txHash: 'tx-refund-2',
+      paymentTxHash: 'tx-partial',
+      amount: 5_000_000n,
+      ledger: 13,
+      refundedAt: new Date(),
+    });
+    expect(fullRefund?.status).toBe('REFUNDED');
+    expect(fullRefund?.refundedAmount).toBe(15_000_000n);
+    expect(fullRefund?.refunds?.[1].amount).toBe(5_000_000n);
+  });
 
   it('getInvoiceById returns the matching invoice', () => {
   const created = memoryStorage.createInvoice(

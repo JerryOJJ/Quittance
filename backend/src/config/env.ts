@@ -104,6 +104,13 @@ export const CONFIG_KEYS = [
   'SELF_URL',
   'RECEIPT_ANCHOR_CONTRACT_ID',
   'ANCHOR_CONTRACT_ID',
+  'KEEPER_SECRET_KEY',
+  'KEEPER_MARGIN_LEDGERS',
+  'KEEPER_EXTEND_TO_LEDGERS',
+  'KEEPER_BATCH_SIZE',
+  'KEEPER_RUN_BUDGET_STROOPS',
+  'KEEPER_DAILY_BUDGET_STROOPS',
+  'KEEPER_INTERVAL_MS',
   'TEST_MODE',
   'REQUIRE_INVOICE_TEST_DATABASE',
   'INVOICE_TEST_DATABASE_URL',
@@ -199,8 +206,6 @@ export interface AppConfig {
   readonly stellarHorizonUrl: string;
   readonly stellarHorizonUrlExplicit: boolean;
   readonly horizonMaxLedgerAgeSeconds: number;
-  readonly sellerPublicKey: string;
-  readonly sellerSecretKey: string;
   readonly allowSimulate: boolean;
   /** Signing seed of the fee-bump sponsor account; unset disables fee sponsorship. */
   readonly feeSponsorSecretKey: string | undefined;
@@ -239,12 +244,22 @@ export interface AppConfig {
   /** Soroban RPC endpoint for contract event indexing (recurring charges). */
   readonly sorobanRpcUrl: string | undefined;
   readonly sorobanRpcUrls: readonly string[];
+  /** Public simulation source for read-only contract calls; never a signing key. */
+  readonly sellerPublicKey: string | undefined;
   readonly webhookSecret: string | undefined;
   readonly webhook: Readonly<WebhookRuntimeConfig>;
   readonly publicUrl: string | undefined;
   readonly appUrl: string | undefined;
   readonly selfUrl: string | undefined;
   readonly anchorContractId: string | undefined;
+  /** Dedicated low-privilege keeper seed for anchor TTL extensions/restores (#1238). */
+  readonly keeperSecretKey: string | undefined;
+  readonly keeperMarginLedgers: number;
+  readonly keeperExtendToLedgers: number;
+  readonly keeperBatchSize: number;
+  readonly keeperRunBudgetStroops: number;
+  readonly keeperDailyBudgetStroops: number;
+  readonly keeperIntervalMs: number;
   readonly escrowContractId: string | undefined;
   readonly escrowTokenContracts: string | undefined;
   readonly escrowSyncToken: string | undefined;
@@ -340,8 +355,6 @@ const rawSchema = z.object({
   STELLAR_NETWORK: z.string().min(1, 'must not be empty').default('TESTNET'),
   STELLAR_HORIZON_URL: optionalUrl,
   HORIZON_MAX_LEDGER_AGE_SECONDS: integerValue(60, 5, 3600),
-  SELLER_PUBLIC_KEY: optionalString,
-  SELLER_SECRET_KEY: optionalString,
   ALLOW_SIMULATE: booleanFlag(false),
   FEE_SPONSOR_SECRET_KEY: optionalString,
   FEE_SPONSOR_SELLER_ALLOWLIST: optionalString,
@@ -362,6 +375,7 @@ const rawSchema = z.object({
   INVOICE_VERIFY_RATE_LIMIT_MAX: integerValue(240, 1),
   SOROBAN_RPC_URL: optionalUrl,
   SOROBAN_RPC_URLS: optionalString,
+  SELLER_PUBLIC_KEY: optionalString,
   RECURRING_CONTRACT_ID: optionalString,
   RECURRING_SYNC_TOKEN: optionalString,
   ESCROW_CONTRACT_ID: optionalString,
@@ -419,6 +433,13 @@ const rawSchema = z.object({
   SELF_URL: optionalUrl,
   RECEIPT_ANCHOR_CONTRACT_ID: optionalString,
   ANCHOR_CONTRACT_ID: optionalString,
+  KEEPER_SECRET_KEY: optionalString,
+  KEEPER_MARGIN_LEDGERS: integerValue(30 * 17_280, 1),
+  KEEPER_EXTEND_TO_LEDGERS: integerValue(90 * 17_280, 1),
+  KEEPER_BATCH_SIZE: integerValue(20, 1, 100),
+  KEEPER_RUN_BUDGET_STROOPS: integerValue(10_000_000, 100),
+  KEEPER_DAILY_BUDGET_STROOPS: integerValue(50_000_000, 100),
+  KEEPER_INTERVAL_MS: integerValue(60 * 60_000, 1_000),
   TEST_MODE: booleanFlag(false),
   REQUIRE_INVOICE_TEST_DATABASE: booleanFlag(false),
   INVOICE_TEST_DATABASE_URL: z.preprocess(
@@ -474,6 +495,12 @@ export function loadConfig(
   env: RawEnv = process.env as RawEnv,
   options: { warn?: (message: string) => void } = {},
 ): AppConfig {
+  // Old deployment templates may still provide this obsolete key. Check only
+  // its presence so the value is never parsed, validated, logged, or retained.
+  if (env.SELLER_SECRET_KEY !== undefined && env.SELLER_SECRET_KEY !== '') {
+    const warn = options.warn ?? ((message: string) => logger.warn(message));
+    warn('SELLER_SECRET_KEY is ignored; Quittance never signs seller payments');
+  }
   const cleaned = cleanEnv(env);
   const parsed = rawSchema.safeParse(cleaned);
 
@@ -510,6 +537,10 @@ export function loadConfig(
   if (data.FEE_SPONSOR_SECRET_KEY !== undefined &&
       !StrKey.isValidEd25519SecretSeed(data.FEE_SPONSOR_SECRET_KEY)) {
     issues.push({ variable: 'FEE_SPONSOR_SECRET_KEY', message: 'must be a valid Stellar secret seed' });
+  }
+  if (data.KEEPER_SECRET_KEY !== undefined &&
+      !StrKey.isValidEd25519SecretSeed(data.KEEPER_SECRET_KEY)) {
+    issues.push({ variable: 'KEEPER_SECRET_KEY', message: 'must be a valid Stellar secret seed' });
   }
   const feeSponsorSellers = (data.FEE_SPONSOR_SELLER_ALLOWLIST ?? '')
     .split(',')
@@ -671,8 +702,6 @@ export function loadConfig(
     stellarHorizonUrl,
     stellarHorizonUrlExplicit,
     horizonMaxLedgerAgeSeconds: data.HORIZON_MAX_LEDGER_AGE_SECONDS,
-    sellerPublicKey: data.SELLER_PUBLIC_KEY ?? '',
-    sellerSecretKey: data.SELLER_SECRET_KEY ?? '',
     allowSimulate: data.ALLOW_SIMULATE,
     feeSponsorSecretKey: data.FEE_SPONSOR_SECRET_KEY,
     feeSponsorSellerAllowlist: Object.freeze(feeSponsorSellers),
@@ -698,6 +727,7 @@ export function loadConfig(
     webhookUrl: data.WEBHOOK_URL,
     sorobanRpcUrl: sorobanRpcUrls[0],
     sorobanRpcUrls: Object.freeze(sorobanRpcUrls),
+    sellerPublicKey: data.SELLER_PUBLIC_KEY,
     webhookSecret: data.WEBHOOK_SECRET,
     webhook: Object.freeze({
       maxPayloadBytes: data.WEBHOOK_MAX_PAYLOAD_BYTES,
@@ -718,6 +748,13 @@ export function loadConfig(
     appUrl: data.APP_URL,
     selfUrl: data.SELF_URL,
     anchorContractId: canonicalAnchor ?? legacyAnchor,
+    keeperSecretKey: data.KEEPER_SECRET_KEY,
+    keeperMarginLedgers: data.KEEPER_MARGIN_LEDGERS,
+    keeperExtendToLedgers: data.KEEPER_EXTEND_TO_LEDGERS,
+    keeperBatchSize: data.KEEPER_BATCH_SIZE,
+    keeperRunBudgetStroops: data.KEEPER_RUN_BUDGET_STROOPS,
+    keeperDailyBudgetStroops: data.KEEPER_DAILY_BUDGET_STROOPS,
+    keeperIntervalMs: data.KEEPER_INTERVAL_MS,
     escrowContractId: data.ESCROW_CONTRACT_ID,
     escrowTokenContracts: data.ESCROW_TOKEN_CONTRACTS,
     escrowSyncToken: data.ESCROW_SYNC_TOKEN,

@@ -118,6 +118,15 @@ describe('claimable balance settlement matcher', () => {
     expect(verifyClaimableCreation(partiallyPaid, forRemainder.transaction, forRemainder.operations).ok).toBe(true);
   });
 
+  it('matches a decimal operation amount against a partially paid bigint invoice total', () => {
+    const partiallyPaid = { ...invoice, amount: 15_000_000n, receivedAmount: 5_000_000n };
+    const forTotal = creationTx({ operation: { amount: '1.5000000' } });
+    expect(verifyClaimableCreation(partiallyPaid, forTotal.transaction, forTotal.operations).ok).toBe(false);
+
+    const forRemainder = creationTx({ operation: { amount: '1.0000000' } });
+    expect(verifyClaimableCreation(partiallyPaid, forRemainder.transaction, forRemainder.operations).ok).toBe(true);
+  });
+
   it('rejects a mismatched memo', () => {
     const { transaction, operations } = creationTx({ transaction: { memo: 'QT-OTHER01' } });
     expect(verifyClaimableCreation(invoice, transaction, operations).ok).toBe(false);
@@ -172,7 +181,7 @@ vi.mock('../src/services/stellar.service', () => ({
   default: { getTransaction: (hash: string) => getTransaction(hash) },
 }));
 
-const { default: app } = await import('../src/server-mvp');
+const { default: app } = await import('../src/app');
 const { default: storage } = await import('../src/storage/memory-storage');
 
 let server: Server;

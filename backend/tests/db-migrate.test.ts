@@ -31,6 +31,7 @@ describe('versioned SQL migrations (issue #1211)', () => {
       '0005_invoice_timestamps_utc',
       '0006_main_store_parity',
       '0007_partial_refunds',
+      '0008_anchor_storage',
       '001_webhook_outbox_and_destinations',
       '20261222_seller_profiles',
     ]);
@@ -45,6 +46,9 @@ describe('versioned SQL migrations (issue #1211)', () => {
     expect(schema).toContain('invoice_status_events');
     expect(schema).toContain('invoice_payments');
     expect(schema).toContain('schema_migrations');
+    expect(schema).toContain('anchor_ledger_key');
+    expect(schema).toContain('event_cursors');
+    expect(schema).toContain('anchor_mismatch_findings');
     for (const file of files) {
       // Each file runs inside the runner's transaction, so it must not commit itself.
       expect(file.sql).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/im);
@@ -69,7 +73,7 @@ describe('versioned SQL migrations (issue #1211)', () => {
       applied_at: new Date(),
     })));
     expect(status.map((row) => row.state)).toEqual([
-      'applied', 'applied', 'pending', 'pending', 'pending', 'pending', 'pending', 'pending', 'pending',
+      'applied', 'applied', 'pending', 'pending', 'pending', 'pending', 'pending', 'pending', 'pending', 'pending',
     ]);
   });
 
