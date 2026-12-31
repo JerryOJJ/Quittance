@@ -289,7 +289,7 @@ export const importInvoices = defineRoute({
   inputErrors: [invalidBackup],
   responses: {
     200: { description: 'Import summary.', schema: success(ImportResult) },
-    ...errors(400, 403),
+    ...errors(400, 403, 500),
     ...sessionErrors(),
   },
 });
@@ -408,7 +408,7 @@ export const getInvoice = defineRoute({
   params: invoiceIdParams,
   responses: {
     200: { description: 'The invoice.', schema: success(Invoice), example: { success: true, data: exampleInvoice } },
-    ...errors(404, 500),
+    ...errors(404, 429, 500, 503),
   },
 });
 
@@ -715,7 +715,7 @@ export const getPaymentInfo = defineRoute({
   params: invoiceIdParams,
   responses: {
     200: { description: 'Payment info.', schema: success(PaymentInfo) },
-    ...errors(404, 500),
+    ...errors(404, 429, 500, 503),
   },
 });
 
@@ -881,7 +881,7 @@ export const sep7Callback = defineRoute({
         replayed: false,
       },
     },
-    ...errors(400, 404, 429, 500, 502),
+    ...errors(400, 404, 429, 500, 502, 503),
   },
 });
 
@@ -933,7 +933,7 @@ export const verifyPayment = defineRoute({
         requestId: 'V1StGXR8_Z5jdHi6B-myT',
       },
     },
-    ...errors(404, 429, 500),
+    ...errors(404, 429, 500, 503),
   },
 });
 

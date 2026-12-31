@@ -8,6 +8,14 @@
  *   single client cannot lock an invoice for other payers)
  * - anonymous reads: per client and path
  * - email send: per seller account and per client
+ * - anchor restore: per invoice and client (always on, #1238)
+ *
+ * The limits that existed before the store was introduced keep their values:
+ * `SELLER_RATE_LIMIT_MAX` per `SELLER_RATE_LIMIT_WINDOW_MS` for create, verify
+ * (now per client) and seller sessions, 60/min for the opt-in global limiter
+ * (`RATE_LIMIT_ENABLED=true`), 5/min for anchor restore.
+ * `SELLER_RATE_LIMIT_ENABLED=false` still switches off the create, verify,
+ * email and anonymous-read policies.
  *
  * `REDIS_URL` selects the Redis sliding-window store (one atomic Lua script).
  * Without it every counter lives in memory and importing this module opens no
@@ -310,6 +318,7 @@ function rejectTooMany(
   now: number,
 ): false {
   const retryAfter = Math.max(1, Math.ceil((result.resetAt - now) / 1000));
+  logger.warn('Rate limit exceeded', { client: bucket.key, count: result.count, limit: bucket.limit });
   res.set('Retry-After', String(retryAfter));
   setHeaders(res, bucket.limit, 0, result.resetAt);
   res.status(429).json({
@@ -573,7 +582,7 @@ export function invoiceVerifyRateLimit(options: RateLimitOptions = {}) {
       (options.maxRequests !== undefined
         ? Math.max(options.maxRequests * 4, config.invoiceVerifyRateLimitMax)
         : config.invoiceVerifyRateLimitMax);
-    const invoiceId = req.params.id ?? req.body?.invoiceId ?? req.body?.id ?? 'unknown';
+    const invoiceId = req.params.id ?? req.params.invoiceId ?? 'unknown';
     const client = clientKeyFromRequest(req);
     const buckets: LimitBucket[] = [
       { key: `invoice-verify-client|${client}`, limit: perClientMax, code: 'CLIENT_RATE_LIMITED' },
@@ -600,13 +609,14 @@ export function anchorRestoreRateLimit(options: RateLimitOptions = {}) {
 
   return (req: Request, res: Response, next: NextFunction): void => {
     const invoiceId = req.params.id ?? 'unknown';
-    const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
-    const clientKey = `anchor-restore|${invoiceId}|${ip}`;
-
     enforceBuckets(
       req, res, next,
       options.store ?? getRateLimitStore(),
-      [{ key: clientKey, limit: maxRequests, code: 'RATE_LIMITED' }],
+      [{
+        key: `anchor-restore|${invoiceId}|${clientKeyFromRequest(req)}`,
+        limit: maxRequests,
+        code: 'RATE_LIMITED',
+      }],
       windowMs,
       options.failurePolicy ?? getConfig().rateLimitRedisFailurePolicy,
     );
@@ -669,11 +679,15 @@ export function emailSendRateLimit(options: RateLimitOptions = {}) {
 
 /** Limits anonymous public reads per client and path. */
 export function anonymousReadRateLimit(options: RateLimitOptions = {}) {
-  const config = getConfig();
-  const windowMs = options.windowMs ?? config.sellerRateLimitWindowMs;
-  const maxRequests = options.maxRequests ?? 120;
   const prefix = options.keyPrefix ?? 'anonymous-read';
   return (req: Request, res: Response, next: NextFunction): void => {
+    if (!sellerLimitsEnabled()) {
+      next();
+      return;
+    }
+    const config = getConfig();
+    const windowMs = options.windowMs ?? config.sellerRateLimitWindowMs;
+    const maxRequests = options.maxRequests ?? 120;
     const client = clientKeyFromRequest(req);
     const buckets: LimitBucket[] = [{
       key: `${prefix}|${client}|${req.path}`,

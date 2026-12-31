@@ -137,6 +137,8 @@ beforeEach(() => {
     expect(fullRefund?.status).toBe('REFUNDED');
     expect(fullRefund?.refundedAmount).toBe(15_000_000n);
     expect(fullRefund?.refunds?.[1].amount).toBe(5_000_000n);
+    expect(memoryStorage.getInvoiceByTxHash('tx-partial')?.id).toBe(invoice.id);
+    expect(memoryStorage.getInvoiceByTxHash('tx-refund-1')?.id).toBe(invoice.id);
   });
 
   it('getInvoiceById returns the matching invoice', () => {

@@ -346,7 +346,7 @@ const rawSchema = z.object({
   REDIS_HOST: z.string().min(1, 'must not be empty').default('localhost'),
   REDIS_PORT: integerValue(6379, 1, 65535),
   REDIS_URL: z.preprocess(
-    (value) => value,
+    (value) => (value === '' ? undefined : value),
     z.string().url('must be a valid URL').refine(
       (value) => /^rediss?:\/\//i.test(value),
       'must be a redis:// or rediss:// URL',
@@ -370,7 +370,10 @@ const rawSchema = z.object({
   SELLER_RATE_LIMIT_WINDOW_MS: integerValue(60_000),
   SELLER_RATE_LIMIT_MAX: integerValue(60),
   RATE_LIMIT_MAX_KEYS: integerValue(50_000, 1),
-  RATE_LIMIT_REDIS_FAILURE_POLICY: z.enum(['allow', 'deny']).optional(),
+  RATE_LIMIT_REDIS_FAILURE_POLICY: z.preprocess(
+    (value) => (value === '' ? undefined : value),
+    z.enum(['allow', 'deny']).optional(),
+  ),
   RATE_LIMIT_REDIS_LOG_INTERVAL_MS: integerValue(60_000, 1),
   INVOICE_VERIFY_RATE_LIMIT_MAX: integerValue(240, 1),
   SOROBAN_RPC_URL: optionalUrl,

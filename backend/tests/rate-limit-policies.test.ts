@@ -3,6 +3,7 @@ import {
   InMemoryRateLimitStore,
   RedisRateLimitStore,
   REDIS_SLIDING_WINDOW_SCRIPT,
+  anchorRestoreRateLimit,
   anonymousReadRateLimit,
   clearRateLimitStore,
   emailSendRateLimit,
@@ -264,5 +265,86 @@ describe('rate limit route policies', () => {
     const e2 = mockRes();
     email(emailReq, e2, next);
     expect(e2.statusCode).toBe(429);
+  });
+});
+
+describe('rate limit failure policy on routes', () => {
+  const brokenStore = {
+    increment() {
+      throw new Error('connect ECONNREFUSED');
+    },
+  };
+  const unavailableStore = {
+    async increment() {
+      return { count: 0, resetAt: Date.now() + 1000, unavailable: true };
+    },
+  };
+
+  it('answers 503 and never reaches the handler when the store fails in production', async () => {
+    setConfigForTests({ NODE_ENV: 'production', FRONTEND_URL: 'https://app.example.com' });
+    for (const store of [brokenStore, unavailableStore]) {
+      for (const middleware of [
+        invoiceVerifyRateLimit({ store }),
+        sellerCreateRateLimit({ store }),
+        anonymousReadRateLimit({ store }),
+        emailSendRateLimit({ store }),
+        anchorRestoreRateLimit({ store }),
+        rateLimitStub({ store }),
+      ]) {
+        const res = mockRes();
+        const next = vi.fn();
+        middleware(req({ params: { id: 'inv-1' }, body: { sellerPublicKey: SELLER_A } }), res, next);
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(next).not.toHaveBeenCalled();
+        expect(res.statusCode).toBe(503);
+        expect(res.body).toMatchObject({ success: false, code: 'RATE_LIMIT_UNAVAILABLE' });
+      }
+    }
+  });
+
+  it('lets the request through outside production, where the default is allow', async () => {
+    for (const store of [brokenStore, unavailableStore]) {
+      const res = mockRes();
+      const next = vi.fn();
+      invoiceVerifyRateLimit({ store })(req({ params: { id: 'inv-1' } }), res, next);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(res.statusCode).toBe(200);
+    }
+  });
+
+  it('keeps the anchor restore limit at 5 per minute per invoice and client, always on', () => {
+    setConfigForTests({ SELLER_RATE_LIMIT_ENABLED: 'false' });
+    const middleware = anchorRestoreRateLimit();
+    for (let i = 0; i < 5; i += 1) {
+      const next = vi.fn();
+      middleware(req({ params: { id: 'inv-9' } }), mockRes(), next);
+      expect(next).toHaveBeenCalledTimes(1);
+    }
+    const limited = mockRes();
+    const blocked = vi.fn();
+    middleware(req({ params: { id: 'inv-9' } }), limited, blocked);
+    expect(blocked).not.toHaveBeenCalled();
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers['Retry-After']).toMatch(/^\d+$/);
+
+    const other = vi.fn();
+    middleware(req({ params: { id: 'inv-9' }, ip: '203.0.113.77' }), mockRes(), other);
+    expect(other).toHaveBeenCalledTimes(1);
+  });
+
+  it('switches the seller-scoped policies off with SELLER_RATE_LIMIT_ENABLED=false', () => {
+    setConfigForTests({ SELLER_RATE_LIMIT_ENABLED: 'false' });
+    for (const middleware of [
+      invoiceVerifyRateLimit({ maxRequests: 1 }),
+      anonymousReadRateLimit({ maxRequests: 1 }),
+      emailSendRateLimit({ maxRequests: 1 }),
+    ]) {
+      for (let i = 0; i < 3; i += 1) {
+        const next = vi.fn();
+        middleware(req({ params: { id: 'inv-1' } }), mockRes(), next);
+        expect(next).toHaveBeenCalledTimes(1);
+      }
+    }
   });
 });

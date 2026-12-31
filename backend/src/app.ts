@@ -821,7 +821,9 @@ export function createApp(dependencies: AppDependencies = {}) {
   // The backup row schema (backupInvoice) lives in routes/definitions/invoices.ts
   // so the OpenAPI document and this handler share it.
   // The request body is the JSON array saved by the dashboard. Validate every
-  // row and every conflict before writing any row to the in-memory store.
+  // row and every conflict before writing any row. Reads and the write go
+  // through the invoice service, so the rows land in the active store
+  // (Postgres when DATABASE_URL is set) rather than always in memory.
   registerRoute(app, defs.invoices.importInvoices, sellerOnly, async (req: Request, res: Response) => {
     const seller = req.sellerAccount;
     const parsed = z.array(backupInvoice).safeParse(req.body);
@@ -834,81 +836,91 @@ export function createApp(dependencies: AppDependencies = {}) {
       return res.status(403).json({ success: false, code: 'SELLER_MISMATCH', error: 'Backup contains invoices for another seller' });
     }
 
-    const storage = await getStorage();
     const ids = new Set<string>();
     const memos = new Set<string>();
     const hashes = new Set<string>();
     const skippedIds: string[] = [];
     const newRows: Invoice[] = [];
-    for (const row of rows) {
-      if (ids.has(row.id)) {
-        return res.status(400).json({ success: false, error: 'Backup contains duplicate invoice IDs' });
-      }
-      ids.add(row.id);
-
-      if (await storage.getInvoiceById(row.id)) {
-        skippedIds.push(row.id);
-        continue;
-      }
-
-      if (memos.has(row.memo) || await storage.getInvoiceByMemo(row.memo)) {
-        return res.status(400).json({ success: false, error: 'Backup contains a memo already in use' });
-      }
-      memos.add(row.memo);
-      if (row.paymentTxHash) {
-        if (hashes.has(row.paymentTxHash) || await storage.getInvoiceByTxHash(row.paymentTxHash)) {
-          return res.status(400).json({ success: false, error: 'Backup contains a payment hash already in use' });
+    try {
+      for (const row of rows) {
+        if (ids.has(row.id)) {
+          return res.status(400).json({ success: false, error: 'Backup contains duplicate invoice IDs' });
         }
-        hashes.add(row.paymentTxHash);
-      }
-      for (const refund of row.refunds ?? []) {
-        if (hashes.has(refund.txHash) || await storage.getInvoiceByTxHash(refund.txHash)) {
-          return res.status(400).json({ success: false, error: 'Backup contains a refund hash already in use' });
+        ids.add(row.id);
+
+        if (await invoiceService.getInvoiceById(row.id)) {
+          skippedIds.push(row.id);
+          continue;
         }
-        hashes.add(refund.txHash);
+
+        if (memos.has(row.memo) || await invoiceService.getInvoiceByMemo(row.memo)) {
+          return res.status(400).json({ success: false, error: 'Backup contains a memo already in use' });
+        }
+        memos.add(row.memo);
+        if (row.paymentTxHash) {
+          if (hashes.has(row.paymentTxHash) || await invoiceService.getInvoiceByTxHash(row.paymentTxHash)) {
+            return res.status(400).json({ success: false, error: 'Backup contains a payment hash already in use' });
+          }
+          hashes.add(row.paymentTxHash);
+        }
+        for (const refund of row.refunds ?? []) {
+          if (hashes.has(refund.txHash) || await invoiceService.getInvoiceByTxHash(refund.txHash)) {
+            return res.status(400).json({ success: false, error: 'Backup contains a refund hash already in use' });
+          }
+          hashes.add(refund.txHash);
+        }
+        const expiresAt = new Date(row.expiresAt);
+        newRows.push({
+          ...row,
+          amount: normalizeStroops(row.amount as any),
+          lineItems: row.lineItems?.map((line) => ({
+            label: line.label,
+            quantity: Number(line.quantity),
+            unitPrice: normalizeStroops(line.unitPrice as any),
+          })),
+          createdAt: new Date(row.createdAt),
+          paidAt: row.paidAt ? new Date(row.paidAt) : undefined,
+          refundedAt: row.refundedAt ? new Date(row.refundedAt) : undefined,
+          refunds: row.refunds?.map((refund) => ({
+            ...refund,
+            amount: normalizeStroops(refund.amount as any),
+            refundedAt: new Date(refund.refundedAt),
+          })),
+          refundedAmount: row.refundedAmount !== undefined
+            ? normalizeStroops(row.refundedAmount as any)
+            : undefined,
+          claimableReclaimAt: row.claimableReclaimAt ? new Date(row.claimableReclaimAt) : undefined,
+          claimableReclaimedAt: row.claimableReclaimedAt
+            ? new Date(row.claimableReclaimedAt)
+            : undefined,
+          expiresAt,
+          originalExpiresAt: row.originalExpiresAt ? new Date(row.originalExpiresAt) : expiresAt,
+          expiryExtended: row.expiryExtended ?? false,
+          payments: row.payments?.map((payment) => ({
+            ...payment,
+            amount: normalizeStroops(payment.amount as any),
+            paidAt: new Date(payment.paidAt),
+          })) ?? [],
+          receivedAmount: normalizeStroops(row.receivedAmount as any),
+        });
       }
-      const expiresAt = new Date(row.expiresAt);
-      newRows.push({
+
+      await invoiceService.importInvoices(newRows.map((row) => ({
         ...row,
-        amount: normalizeStroops(row.amount as any),
-        lineItems: row.lineItems?.map((line) => ({
-          label: line.label,
-          quantity: Number(line.quantity),
-          unitPrice: normalizeStroops(line.unitPrice as any),
-        })),
-        createdAt: new Date(row.createdAt),
-        paidAt: row.paidAt ? new Date(row.paidAt) : undefined,
-        refundedAt: row.refundedAt ? new Date(row.refundedAt) : undefined,
-        refunds: row.refunds?.map((refund) => ({
-          ...refund,
-          amount: normalizeStroops(refund.amount as any),
-          refundedAt: new Date(refund.refundedAt),
-        })),
-        refundedAmount: row.refundedAmount !== undefined
-          ? normalizeStroops(row.refundedAmount as any)
-          : undefined,
-        claimableReclaimAt: row.claimableReclaimAt ? new Date(row.claimableReclaimAt) : undefined,
-        claimableReclaimedAt: row.claimableReclaimedAt
-          ? new Date(row.claimableReclaimedAt)
-          : undefined,
-        expiresAt,
-        originalExpiresAt: row.originalExpiresAt ? new Date(row.originalExpiresAt) : expiresAt,
-        expiryExtended: row.expiryExtended ?? false,
-        payments: row.payments?.map((payment) => ({
-          ...payment,
-          amount: normalizeStroops(payment.amount as any),
-          paidAt: new Date(payment.paidAt),
-        })) ?? [],
-        receivedAmount: normalizeStroops(row.receivedAmount as any),
-      });
+        payments: [],
+        receivedAmount: 0n,
+      })));
+      res.json({ success: true, data: { imported: newRows.length, skippedIds } });
+    } catch (error: any) {
+      if (error?.code === '22P02') {
+        return res.status(400).json({ success: false, code: 'INVALID_BACKUP', error: 'Invalid invoice backup' });
+      }
+      if (error?.code === '23505') {
+        return res.status(400).json({ success: false, error: 'Backup conflicts with an existing invoice' });
+      }
+      logger.error('Import invoices error', errorFields(error));
+      return res.status(500).json({ success: false, error: 'Failed to import invoices' });
     }
-
-    await storage.importInvoices(newRows.map((row) => ({
-      ...row,
-      payments: [],
-      receivedAmount: 0n,
-    })));
-    res.json({ success: true, data: { imported: newRows.length, skippedIds } });
   });
 
   // Registered before `/api/invoices/:id`: Express matches in registration

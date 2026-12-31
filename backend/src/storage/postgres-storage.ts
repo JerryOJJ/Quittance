@@ -424,6 +424,8 @@ export class PostgresStorage {
       customer_email: 'customerEmail', status: 'status', payment_tx_hash: 'paymentTxHash',
       payer_public_key: 'payerPublicKey', ledger: 'ledger', created_at: 'createdAt', paid_at: 'paidAt',
       refund_tx_hash: 'refundTxHash', refunded_at: 'refundedAt', refund_ledger: 'refundLedger',
+      claimable_balance_id: 'claimableBalanceId', claim_tx_hash: 'claimTxHash',
+      claimable_reclaim_at: 'claimableReclaimAt', claimable_reclaimed_at: 'claimableReclaimedAt',
       expires_at: 'expiresAt', original_expires_at: 'originalExpiresAt', expiry_extended: 'expiryExtended',
       anchoring_tx_hash: 'anchoringTxHash', batch_anchor: 'batchAnchor',
       payments: 'payments', received_amount: 'receivedAmount',
@@ -432,12 +434,17 @@ export class PostgresStorage {
       escrow_create_tx_hash: 'escrowCreateTxHash', funding_tx_hash: 'fundingTxHash', release_tx_hash: 'releaseTxHash',
       sponsorship_enabled: 'sponsorshipEnabled', fee_sponsorship_enabled: 'feeSponsorshipEnabled',
     } as const;
-    const columns = [...Object.keys(fields), 'payees', 'metadata'];
+    const columns = [...Object.keys(fields), 'payees', 'refunds', 'refunded_amount', 'metadata'];
     const rows = invoices.map(invoice => {
       const paymentsJson = (invoice.payments ?? []).map((payment) => ({
         ...payment,
         amount: serializeStroops(payment.amount),
         paidAt: payment.paidAt instanceof Date ? payment.paidAt.toISOString() : payment.paidAt,
+      }));
+      const refundsJson = (invoice.refunds ?? []).map((refund) => ({
+        ...refund,
+        amount: serializeStroops(refund.amount),
+        refundedAt: refund.refundedAt instanceof Date ? refund.refundedAt.toISOString() : refund.refundedAt,
       }));
       const lineItems = invoice.lineItems?.map((line) => ({
         label: line.label,
@@ -458,48 +465,88 @@ export class PostgresStorage {
           return [column, value];
         })),
         payees: invoice.payees && invoice.payees.length > 0 ? invoice.payees : null,
+        refunds: refundsJson,
+        refunded_amount: serializeStroops(invoice.refundedAmount ?? 0n),
         metadata: lineItems && lineItems.length > 0 ? { lineItems } : null,
       };
     });
     const names = columns.join(', ');
-    await this.db.query(
-      `INSERT INTO invoices (${names})
-       SELECT ${names} FROM jsonb_populate_recordset(NULL::invoices, $1::jsonb)
-       ON CONFLICT (id) DO NOTHING`,
-      [JSON.stringify(rows)],
-    );
-
-    const paymentRows = invoices.flatMap((invoice) => {
-      const payments = [...(invoice.payments ?? [])];
-      if (
-        invoice.paymentTxHash &&
-        !payments.some((payment) => payment.txHash === invoice.paymentTxHash)
-      ) {
-        payments.push({
-          txHash: invoice.paymentTxHash,
-          amount: invoice.amount,
-          payerPublicKey: invoice.payerPublicKey ?? '',
-          ledger: invoice.ledger ?? 0,
-          paidAt: invoice.paidAt ?? invoice.createdAt,
-        });
-      }
-      return payments.map((payment) => ({
-        tx_hash: payment.txHash,
-        invoice_id: invoice.id,
-        amount: serializeStroops(payment.amount),
-        payer_public_key: payment.payerPublicKey || null,
-        ledger: payment.ledger ?? null,
-        paid_at: payment.paidAt instanceof Date ? payment.paidAt.toISOString() : payment.paidAt,
-      }));
-    });
-    if (paymentRows.length > 0) {
-      await this.db.query(
-        `INSERT INTO invoice_payments (tx_hash, invoice_id, amount, payer_public_key, ledger, paid_at)
-         SELECT tx_hash, invoice_id, amount, payer_public_key, ledger, paid_at
-         FROM jsonb_populate_recordset(NULL::invoice_payments, $1::jsonb)
-         ON CONFLICT (tx_hash) DO NOTHING`,
-        [JSON.stringify(paymentRows)],
+    // One transaction: the invoices, payments and refund rows are restored
+    // together or not at all.
+    const client = await this.db.connect();
+    try {
+      await client.query('BEGIN');
+      const inserted = await client.query(
+        `INSERT INTO invoices (${names})
+         SELECT ${names} FROM jsonb_populate_recordset(NULL::invoices, $1::jsonb)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id`,
+        [JSON.stringify(rows)],
       );
+      const insertedIds = new Set(inserted.rows.map((row: any) => row.id));
+      const imported = invoices.filter((invoice) => insertedIds.has(invoice.id));
+
+      const paymentRows = imported.flatMap((invoice) => {
+        const payments = [...(invoice.payments ?? [])];
+        if (
+          invoice.paymentTxHash &&
+          !payments.some((payment) => payment.txHash === invoice.paymentTxHash)
+        ) {
+          payments.push({
+            txHash: invoice.paymentTxHash,
+            amount: invoice.amount,
+            payerPublicKey: invoice.payerPublicKey ?? '',
+            ledger: invoice.ledger ?? 0,
+            paidAt: invoice.paidAt ?? invoice.createdAt,
+          });
+        }
+        return payments.map((payment) => ({
+          tx_hash: payment.txHash,
+          invoice_id: invoice.id,
+          amount: serializeStroops(payment.amount),
+          payer_public_key: payment.payerPublicKey || null,
+          ledger: payment.ledger ?? null,
+          paid_at: payment.paidAt instanceof Date ? payment.paidAt.toISOString() : payment.paidAt,
+        }));
+      });
+      if (paymentRows.length > 0) {
+        await client.query(
+          `INSERT INTO invoice_payments (tx_hash, invoice_id, amount, payer_public_key, ledger, paid_at)
+           SELECT tx_hash, invoice_id, amount, payer_public_key, ledger, paid_at
+           FROM jsonb_populate_recordset(NULL::invoice_payments, $1::jsonb)
+           ON CONFLICT (tx_hash) DO NOTHING`,
+          [JSON.stringify(paymentRows)],
+        );
+      }
+
+      const refundRows = imported.flatMap((invoice) =>
+        (invoice.refunds ?? []).map((refund) => ({
+          tx_hash: refund.txHash,
+          invoice_id: invoice.id,
+          payment_tx_hash: refund.paymentTxHash,
+          amount: serializeStroops(refund.amount),
+          ledger: refund.ledger,
+          refunded_at: refund.refundedAt instanceof Date ? refund.refundedAt.toISOString() : refund.refundedAt,
+        })),
+      );
+      if (refundRows.length > 0) {
+        await client.query(
+          `INSERT INTO invoice_refunds (tx_hash, invoice_id, payment_tx_hash, amount, ledger, refunded_at)
+           SELECT tx_hash, invoice_id, payment_tx_hash, amount, ledger, refunded_at
+           FROM jsonb_to_recordset($1::jsonb) AS refund(
+             tx_hash VARCHAR(64), invoice_id UUID, payment_tx_hash VARCHAR(64),
+             amount NUMERIC, ledger BIGINT, refunded_at TIMESTAMPTZ
+           )
+           ON CONFLICT (tx_hash) DO NOTHING`,
+          [JSON.stringify(refundRows)],
+        );
+      }
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
     }
   }
 
@@ -570,7 +617,12 @@ export class PostgresStorage {
             SELECT 1 FROM jsonb_array_elements(COALESCE(payments, '[]'::jsonb)) p
             WHERE p->>'txHash' = $1
           )
+          OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements(COALESCE(refunds, '[]'::jsonb)) r
+            WHERE r->>'txHash' = $1
+          )
           OR EXISTS (SELECT 1 FROM invoice_payments WHERE tx_hash = $1)
+          OR id IN (SELECT invoice_id FROM invoice_refunds WHERE tx_hash = $1)
        LIMIT 1`,
       [txHash]
     );

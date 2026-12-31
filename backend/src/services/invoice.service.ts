@@ -10,7 +10,7 @@ import { CreateInvoiceInput } from '../utils/validation';
 import { assertCanExtendExpiry, isInvoiceExpired } from '../utils/invoice-expiry';
 import { getStorage } from '../storage/storage-factory';
 import type { InvoiceStore } from '../storage/storage-factory';
-import type { InvoiceRefund, InvoiceRefundInput, UnmatchedPayment } from '../storage/memory-storage';
+import type { Invoice, InvoiceRefund, InvoiceRefundInput, UnmatchedPayment } from '../storage/memory-storage';
 import type { StatusEvent, StatusEventStatus } from '../storage/memory-storage';
 import { normalizeStroops } from '../utils/amount-compare';
 import { DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT } from '../utils/parse-pagination';
@@ -246,6 +246,15 @@ export class InvoiceService {
   async getInvoiceByMemo(memo: string): Promise<any | null> {
     const storage = await this.storageProvider();
     return storage.getInvoiceByMemo(memo);
+  }
+
+  /**
+   * Restore validated backup rows through the active store, so an import
+   * lands in Postgres when Postgres is the store (issue #1212).
+   */
+  async importInvoices(invoices: Invoice[]): Promise<void> {
+    const storage = await this.storageProvider();
+    await storage.importInvoices(invoices);
   }
 
   /**
